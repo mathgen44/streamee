@@ -25,6 +25,11 @@
 param(
     [string]$DllPath,
     [string]$EndpointId,
+    # Endpoint (par défaut) : effet de point de terminaison (EFX), appliqué au micro lui-même,
+    #   y compris pour les logiciels qui l'ouvrent en mode brut (Discord, certains jeux).
+    # Stream : effet de flux (SFX), contourné par le mode brut. Gardé en solution de repli.
+    [ValidateSet('Stream', 'Endpoint')]
+    [string]$Slot = 'Endpoint',
     [switch]$FromApp
 )
 
@@ -61,6 +66,10 @@ $BackupRoot   = 'SOFTWARE\Streamee\Backup'
 $PK_SFX          = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5'   # PKEY_FX_StreamEffectClsid
 $PK_SFX_COMPOSITE= '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13'  # PKEY_CompositeFX_StreamEffectClsid
 $PK_SFX_MODES    = '{d3993a3f-99c2-4402-b5ec-a92a0367664b},5'   # PKEY_SFX_ProcessingModes_Supported_For_Streaming
+$PK_EFX          = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7'   # PKEY_FX_EndpointEffectClsid
+$PK_EFX_COMPOSITE= '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15'  # PKEY_CompositeFX_EndpointEffectClsid
+$PK_EFX_MODES    = '{d3993a3f-99c2-4402-b5ec-a92a0367664b},7'   # PKEY_EFX_ProcessingModes_Supported_For_Streaming
+$MODE_RAW        = '{9E90EA20-B493-4FD1-A1A8-7E1361A956CF}'     # AUDIO_SIGNALPROCESSINGMODE_RAW
 $PK_DISABLE_FX   = '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5'   # PKEY_AudioEndpoint_Disable_SysFx
 $PK_DEVICE_DESC  = '{a45c254e-df1c-4efd-8020-67d146a850e0},2'   # « Microphone »
 $PK_IFACE_NAME   = '{b3f8fa53-0004-438e-9003-51a46e139bfc},6'   # « Arctis Nova Pro », etc.
@@ -207,44 +216,75 @@ try {
     $fx = $HKLM.OpenSubKey("$epPath\FxProperties", $true)
     $props = $HKLM.OpenSubKey("$epPath\Properties", $true)
 
-    # Sauvegarde des valeurs d'origine (une seule fois : une réinstallation ne l'écrase pas).
+    # Sauvegarde des valeurs d'origine, valeur par valeur : une valeur déjà sauvegardée n'est jamais
+    # écrasée (une réinstallation ne doit pas sauvegarder nos propres réglages comme « d'origine »).
     $backupPath = "$BackupRoot\$($target.Id)"
-    if (-not $HKLM.OpenSubKey($backupPath)) {
-        Write-Step 'Sauvegarde des réglages d''origine du micro'
-        $bk = $HKLM.CreateSubKey($backupPath)
-        $bk.SetValue('Name', $target.Name)
-        foreach ($pair in @(@('FX', $fx, $PK_SFX), @('FX', $fx, $PK_SFX_COMPOSITE), @('FX', $fx, $PK_SFX_MODES), @('P', $props, $PK_DISABLE_FX))) {
-            $src = $pair[1]; $name = $pair[2]
-            $names = $src.GetValueNames()
-            if ($names -contains $name) {
-                $kind = $src.GetValueKind($name)
-                $bk.SetValue("$($pair[0])|$name", $src.GetValue($name, $null, 'DoNotExpandEnvironmentNames'), $kind)
-            } else {
-                $bk.SetValue("$($pair[0])|$name|absent", 1, [Microsoft.Win32.RegistryValueKind]::DWord)
-            }
+    $bk = $HKLM.CreateSubKey($backupPath)
+    $bk.SetValue('Name', $target.Name)
+    $saved = $bk.GetValueNames()
+    foreach ($pair in @(@('FX', $fx, $PK_SFX), @('FX', $fx, $PK_SFX_COMPOSITE), @('FX', $fx, $PK_SFX_MODES),
+                        @('FX', $fx, $PK_EFX), @('FX', $fx, $PK_EFX_COMPOSITE), @('FX', $fx, $PK_EFX_MODES),
+                        @('P', $props, $PK_DISABLE_FX))) {
+        $src = $pair[1]; $name = $pair[2]; $tag = "$($pair[0])|$name"
+        if ($saved -contains $tag -or $saved -contains "$tag|absent") { continue }
+        if ($src.GetValueNames() -contains $name) {
+            $bk.SetValue($tag, $src.GetValue($name, $null, 'DoNotExpandEnvironmentNames'), $src.GetValueKind($name))
+        } else {
+            $bk.SetValue("$tag|absent", 1, [Microsoft.Win32.RegistryValueKind]::DWord)
         }
-        $bk.Close()
     }
 
-    Write-Step 'Ajout de Streamee dans la chaîne d''effets du micro'
-    if ($fx.GetValueNames() -contains $PK_SFX_COMPOSITE) {
-        # Chaîne composite (Windows 10+) : on se place en tête, les effets existants restent actifs.
-        $list = @($fx.GetValue($PK_SFX_COMPOSITE))
-        if ($list -notcontains $Clsid) {
-            $fx.SetValue($PK_SFX_COMPOSITE, [string[]](@($Clsid) + $list), [Microsoft.Win32.RegistryValueKind]::MultiString)
+    # Remet une valeur de FxProperties telle qu'elle était avant Streamee.
+    function Restore-FxValue([string]$name) {
+        $names = $bk.GetValueNames()
+        if ($names -contains "FX|$name") {
+            $fx.SetValue($name, $bk.GetValue("FX|$name", $null, 'DoNotExpandEnvironmentNames'), $bk.GetValueKind("FX|$name"))
+        } elseif ($fx.GetValueNames() -contains $name) {
+            $fx.DeleteValue($name)
         }
-    } else {
-        $previous = $fx.GetValue($PK_SFX)
-        if ($previous -and $previous -ne $Clsid) {
-            Write-Warning "Le micro avait déjà un effet ($previous) : il est remplacé et sera remis par uninstall-apo.ps1."
-        }
-        $fx.SetValue($PK_SFX, $Clsid, [Microsoft.Win32.RegistryValueKind]::String)
     }
-    # Modes de traitement où notre effet s'applique : normal et communications.
-    $modes = @()
-    if ($fx.GetValueNames() -contains $PK_SFX_MODES) { $modes = @($fx.GetValue($PK_SFX_MODES)) }
-    foreach ($m in @($MODE_DEFAULT, $MODE_COMMS)) { if ($modes -notcontains $m) { $modes += $m } }
-    $fx.SetValue($PK_SFX_MODES, [string[]]$modes, [Microsoft.Win32.RegistryValueKind]::MultiString)
+
+    # Pose Streamee dans une chaîne d'effets (flux ou point de terminaison).
+    function Add-Effect([string]$pk, [string]$pkComposite, [string]$pkModes, [string[]]$wantedModes) {
+        if ($fx.GetValueNames() -contains $pkComposite) {
+            # Chaîne composite : on se place en tête, les effets existants restent actifs.
+            $list = @($fx.GetValue($pkComposite))
+            if ($list -notcontains $Clsid) {
+                $fx.SetValue($pkComposite, [string[]](@($Clsid) + $list), [Microsoft.Win32.RegistryValueKind]::MultiString)
+            }
+        } else {
+            $previous = $fx.GetValue($pk)
+            if ($previous -and $previous -ne $Clsid) {
+                Write-Warning "Le micro avait déjà un effet ($previous) : il est remplacé et sera remis par uninstall-apo.ps1."
+            }
+            $fx.SetValue($pk, $Clsid, [Microsoft.Win32.RegistryValueKind]::String)
+        }
+        $modes = @()
+        if ($fx.GetValueNames() -contains $pkModes) { $modes = @($fx.GetValue($pkModes)) }
+        foreach ($m in $wantedModes) { if ($modes -notcontains $m) { $modes += $m } }
+        $fx.SetValue($pkModes, [string[]]$modes, [Microsoft.Win32.RegistryValueKind]::MultiString)
+    }
+
+    # Retire Streamee d'une chaîne d'effets (changement d'emplacement).
+    function Remove-Effect([string]$pk, [string]$pkComposite, [string]$pkModes) {
+        if ($fx.GetValueNames() -contains $pkComposite) {
+            $list = @($fx.GetValue($pkComposite)) | Where-Object { $_ -ne $Clsid }
+            $fx.SetValue($pkComposite, [string[]]@($list), [Microsoft.Win32.RegistryValueKind]::MultiString)
+        }
+        if ($fx.GetValue($pk) -eq $Clsid) { Restore-FxValue $pk }
+        Restore-FxValue $pkModes
+    }
+
+    if ($Slot -eq 'Endpoint') {
+        Write-Step 'Ajout de Streamee comme effet du micro (point de terminaison)'
+        Remove-Effect $PK_SFX $PK_SFX_COMPOSITE $PK_SFX_MODES
+        Add-Effect $PK_EFX $PK_EFX_COMPOSITE $PK_EFX_MODES @($MODE_DEFAULT, $MODE_COMMS, $MODE_RAW)
+    } else {
+        Write-Step 'Ajout de Streamee dans la chaîne d''effets du micro (flux)'
+        Remove-Effect $PK_EFX $PK_EFX_COMPOSITE $PK_EFX_MODES
+        Add-Effect $PK_SFX $PK_SFX_COMPOSITE $PK_SFX_MODES @($MODE_DEFAULT, $MODE_COMMS)
+    }
+    $bk.Close()
     # « Améliorations audio » activées, sinon Windows ignore tous les effets du micro.
     $kind = if ($props.GetValueNames() -contains $PK_DISABLE_FX) { $props.GetValueKind($PK_DISABLE_FX) } else { [Microsoft.Win32.RegistryValueKind]::DWord }
     $props.SetValue($PK_DISABLE_FX, 0, $kind)

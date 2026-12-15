@@ -24,6 +24,9 @@ const SHM_BYTES: usize = HEADER_BYTES + RING_FRAMES * 2 * 4;
 const LEAD_MS: u32 = 30;
 /// Au-delà, on considère que plus aucun logiciel n'écoute le micro.
 const HEARTBEAT_TIMEOUT_MS: u64 = 400;
+/// L'APO tourne mais sa position de lecture ne bouge plus depuis ce délai : une instance est
+/// restée en retard (anciennes versions de l'APO), on débloque.
+const STALL_MS: u64 = 300;
 const CHUNK_FRAMES: usize = 256;
 
 /// Vue typée sur le fichier projeté.
@@ -62,6 +65,8 @@ impl Shm {
     pub fn read_frame(&self) -> i64 { self.i64_at(24).load(Ordering::Acquire) }
     pub fn write_frame(&self) -> i64 { self.i64_at(32).load(Ordering::Acquire) }
     pub fn publish_write_frame(&self, f: i64) { self.i64_at(32).store(f, Ordering::Release) }
+    /// Remet read_frame à 0 : chaque instance de l'APO y republie aussitôt sa position (maximum).
+    pub fn reset_read_frame(&self) { self.i64_at(24).store(0, Ordering::Release) }
 
     /// Copie des trames stéréo dans l'anneau à partir de la trame absolue `at`.
     pub fn write_ring(&mut self, at: i64, frames: &[f32]) {
@@ -110,8 +115,10 @@ pub fn now_ms() -> u64 {
 /// Séparé de la boucle pour être testable sans APO.
 pub fn pump(shm: &mut Shm, engine: &Mutex<Engine>, mut write_at: i64, scratch: &mut Vec<f32>) -> i64 {
     let read_at = shm.read_frame();
-    if write_at < read_at {
-        write_at = read_at; // l'APO nous a doublés (pause, saccade) : on se recale
+    // L'APO nous a doublés (pause, saccade), ou bien sa position a reculé (instance en retard
+    // qui republie la sienne) : dans les deux cas on se recale sur sa lecture.
+    if write_at < read_at || write_at > read_at + (RING_FRAMES / 2) as i64 {
+        write_at = read_at;
     }
     let lead = (shm.apo_rate().max(8000) * LEAD_MS / 1000) as i64;
     let target = read_at + lead;
@@ -125,6 +132,32 @@ pub fn pump(shm: &mut Shm, engine: &Mutex<Engine>, mut write_at: i64, scratch: &
         shm.publish_write_frame(write_at);
     }
     write_at
+}
+
+/// Surveille la position de lecture de l'APO pendant qu'il tourne.
+#[derive(Default)]
+pub struct StallGuard {
+    last_read: i64,
+    since_ms: u64,
+}
+
+impl StallGuard {
+    /// Vrai si `read` n'a pas bougé depuis STALL_MS (alors que l'APO est actif).
+    pub fn check(&mut self, read: i64, now: u64) -> bool {
+        if read != self.last_read || self.since_ms == 0 {
+            self.last_read = read;
+            self.since_ms = now;
+            return false;
+        }
+        if now.saturating_sub(self.since_ms) >= STALL_MS {
+            self.since_ms = now; // une seule relance par période
+            return true;
+        }
+        false
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Fil d'envoi vers le micro. Tourne tant que `running` est vrai.
@@ -143,6 +176,7 @@ pub fn spawn_writer(engine: Arc<Mutex<Engine>>, status: Arc<Mutex<InjectStatus>>
             let mut rate = 0u32;
             let mut scratch = Vec::with_capacity(CHUNK_FRAMES * 2);
             let mut retry_in = 0u32;
+            let mut stall = StallGuard::default();
 
             while running.load(Ordering::Relaxed) {
                 if shm.is_none() {
@@ -160,7 +194,8 @@ pub fn spawn_writer(engine: Arc<Mutex<Engine>>, status: Arc<Mutex<InjectStatus>>
                 }
                 let s = shm.as_mut().unwrap();
                 let hb = s.heartbeat();
-                let active = hb != 0 && now_ms().saturating_sub(hb) < HEARTBEAT_TIMEOUT_MS;
+                // Fréquence nulle : en-tête en cours de réécriture (installation) — pas encore prêt.
+                let active = hb != 0 && s.apo_rate() != 0 && now_ms().saturating_sub(hb) < HEARTBEAT_TIMEOUT_MS;
                 {
                     let mut st = status.lock();
                     st.ready = true;
@@ -173,6 +208,7 @@ pub fn spawn_writer(engine: Arc<Mutex<Engine>>, status: Arc<Mutex<InjectStatus>>
                         engine.lock().clear_inject();
                     }
                     was_active = false;
+                    stall.reset();
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -182,6 +218,13 @@ pub fn spawn_writer(engine: Arc<Mutex<Engine>>, status: Arc<Mutex<InjectStatus>>
                     engine.lock().set_inject_rate(rate);
                     write_at = s.write_frame().max(s.read_frame());
                     was_active = true;
+                }
+                if stall.check(s.read_frame(), now_ms()) {
+                    // L'instance qui tourne lit derrière read_frame : on le remet à 0 pour qu'elle
+                    // y publie sa vraie position, et on repart de là.
+                    s.reset_read_frame();
+                    thread::sleep(Duration::from_millis(20)); // le temps d'un passage de l'APO
+                    write_at = s.read_frame();
                 }
                 write_at = pump(s, &engine, write_at, &mut scratch);
                 thread::sleep(Duration::from_millis(2));
@@ -239,6 +282,37 @@ mod tests {
         let w2 = pump(&mut shm, &engine, w, &mut scratch);
         assert_eq!(w2, RING_FRAMES as i64 - 10 + 1440);
         assert!(shm.ring_frame(RING_FRAMES as i64 + 5).0 > 0.3);
+    }
+
+    #[test]
+    fn stall_guard_fires_once_per_period() {
+        let mut g = StallGuard::default();
+        assert!(!g.check(100, 1_000));
+        assert!(!g.check(100, 1_200));
+        assert!(g.check(100, 1_300)); // 300 ms sans bouger
+        assert!(!g.check(100, 1_400)); // pas de relance en rafale
+        assert!(!g.check(200, 1_700)); // ça repart
+        assert!(!g.check(300, 2_100));
+    }
+
+    /// Le cas vu en vrai : read_frame bloqué devant une instance en retard.
+    #[test]
+    fn reset_lets_writer_follow_lagging_reader() {
+        let dir = tempdir();
+        let mut shm = make_shm(&dir);
+        let engine = Mutex::new(Engine::new());
+        engine.lock().set_inject_rate(48000);
+        let mut scratch = Vec::new();
+        shm.i64_at(24).store(1_000_000, Ordering::Release);
+        let w = pump(&mut shm, &engine, 0, &mut scratch);
+        assert_eq!(w, 1_000_000 + 1440);
+        // Après la remise à 0, l'instance en retard (trame 400 000) republie sa position.
+        shm.reset_read_frame();
+        shm.i64_at(24).store(400_000, Ordering::Release);
+        // Même sans repartir de read_frame, l'écriture trop en avance se recale toute seule.
+        let w2 = pump(&mut shm, &engine, w, &mut scratch);
+        assert_eq!(w2, 400_000 + 1440);
+        assert_eq!(shm.write_frame(), w2);
     }
 
     fn tempdir() -> std::path::PathBuf {

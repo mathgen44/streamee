@@ -54,7 +54,10 @@ Streamee (pad)  ──►  tampon partagé  ──►  filtre APO sur le micro  
 
 - Windows 10/11 uniquement.
 - Si le micro avait déjà un effet propre au fabricant (hors chaîne « composite »), il est mis de côté pendant que Streamee est installé, et remis à la désinstallation.
-- Un logiciel qui ouvre le micro en **mode exclusif** ou en mode « brut » (raw) contourne tous les filtres Windows : rare pour les jeux et Discord.
+- Le filtre est posé comme **effet du micro lui-même** (EFX) : il s'applique aussi aux logiciels qui ouvrent le micro en mode « brut », comme Discord. Seul le **mode exclusif** (rare) le contourne.
+- Si tu utilises **SteelSeries Sonar** (ou un autre logiciel qui crée un micro virtuel), installe Streamee sur le micro virtuel (« SteelSeries Sonar - Microphone ») et non sur le vrai micro : sinon la réduction de bruit de Sonar efface les sons.
+- Les suppressions de bruit des logiciels eux-mêmes (Krisp dans Discord, par exemple) peuvent atténuer les sons, puisqu'elles ne gardent que la voix.
+- Pour déclencher un pad depuis un Stream Deck ou un script : `streamee.exe --play "nom du pad"` (et `--stop` pour tout couper).
 - Le filtre doit être réinstallé si Windows recrée le périphérique (nouveau pilote, autre port USB).
 
 ## Compiler

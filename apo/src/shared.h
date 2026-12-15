@@ -11,7 +11,9 @@
 //   - l'application écrit des trames stéréo float32 dans l'anneau, PUIS publie write_frame ;
 //   - chaque instance de l'APO lit [curseur, curseur + n) en ignorant ce qui n'est pas
 //     encore écrit ou déjà écrasé, et publie read_frame (maximum des instances) ;
-//   - l'application garde write_frame environ 25 ms devant read_frame.
+//   - une instance qui a plus de 100 ms de retard sur read_frame s'y recale ;
+//   - l'application garde write_frame environ 30 ms devant read_frame ; si read_frame
+//     ne bouge plus alors que l'APO tourne, elle le remet à 0 pour que les instances le republient.
 #pragma once
 #include <stdint.h>
 

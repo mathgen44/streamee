@@ -494,6 +494,37 @@ fn launch_elevated(_script: &Path, _endpoint: Option<&str>) -> Result<(), String
 
 // ------------------------------------------------------------------ Démarrage
 
+/// Pad désigné par son nom (sans tenir compte des majuscules) ou son identifiant.
+fn find_pad_id(cfg: &Config, key: &str) -> Option<String> {
+    let k = key.trim().to_lowercase();
+    cfg.pads
+        .iter()
+        .find(|p| p.id == key || p.name.to_lowercase() == k)
+        .or_else(|| cfg.pads.iter().find(|p| p.name.to_lowercase().contains(&k)))
+        .map(|p| p.id.clone())
+}
+
+/// Commandes passées par une seconde instance. Renvoie vrai si une commande a été reconnue.
+fn run_cli_command(app: &AppHandle, args: &[String]) -> bool {
+    let state = app.state::<AppState>();
+    let mut it = args.iter().skip(1);
+    match it.next().map(String::as_str) {
+        Some("--play") => {
+            let key = it.cloned().collect::<Vec<_>>().join(" ");
+            let id = find_pad_id(&state.config.lock(), &key);
+            if let Some(id) = id {
+                trigger_pad(&state, &id);
+            }
+            true
+        }
+        Some("--stop") => {
+            state.engine.lock().stop(None);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Supprime les images qui ne sont plus utilisées par aucun pad.
 fn clean_images(dir: &Path, cfg: &Config) {
     let used: std::collections::HashSet<&str> = cfg.pads.iter().filter_map(|p| p.image.as_deref()).collect();
@@ -507,10 +538,14 @@ fn clean_images(dir: &Path, cfg: &Config) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // « streamee.exe --play <pad> » ou « --stop » : commande pour un Stream Deck, un script…
+            // Sinon, on ramène simplement la fenêtre au premier plan.
+            if !run_cli_command(app, &args) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.set_focus();
+                }
             }
         }))
         .plugin(tauri_plugin_dialog::init())

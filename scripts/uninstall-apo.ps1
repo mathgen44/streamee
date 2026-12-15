@@ -28,6 +28,7 @@ $DataDir     = Join-Path $env:ProgramData 'Streamee'
 $CaptureRoot = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture'
 $BackupRoot  = 'SOFTWARE\Streamee\Backup'
 $PK_SFX_COMPOSITE = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13'
+$PK_EFX_COMPOSITE = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15'
 $HKLM = [Microsoft.Win32.Registry]::LocalMachine
 
 Write-Host '-> Arrêt du service audio' -ForegroundColor Cyan
@@ -53,10 +54,12 @@ try {
                     $dest.SetValue($name, $bk.GetValue($entry, $null, 'DoNotExpandEnvironmentNames'), $bk.GetValueKind($entry))
                 }
             }
-            # Si la chaîne composite a changé depuis, on retire au moins notre CLSID.
-            if ($fx.GetValueNames() -contains $PK_SFX_COMPOSITE) {
-                $list = @($fx.GetValue($PK_SFX_COMPOSITE)) | Where-Object { $_ -ne $Clsid }
-                $fx.SetValue($PK_SFX_COMPOSITE, [string[]]@($list), [Microsoft.Win32.RegistryValueKind]::MultiString)
+            # Si une chaîne composite a changé depuis, on retire au moins notre CLSID.
+            foreach ($composite in @($PK_SFX_COMPOSITE, $PK_EFX_COMPOSITE)) {
+                if ($fx.GetValueNames() -contains $composite) {
+                    $list = @($fx.GetValue($composite)) | Where-Object { $_ -ne $Clsid }
+                    $fx.SetValue($composite, [string[]]@($list), [Microsoft.Win32.RegistryValueKind]::MultiString)
+                }
             }
             $fx.Close(); $props.Close(); $bk.Close()
         }

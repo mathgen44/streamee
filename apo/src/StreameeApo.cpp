@@ -205,11 +205,15 @@ void StreameeApo::MixInjected(float* out, UINT32 frames) {
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&h->apo_heartbeat), (LONG64)GetTickCount64());
 
     const int64_t written = AtomicLoad64(&h->write_frame);  // barrière complète : l'anneau est à jour jusqu'ici
-    if (m_cursor < 0) {
-        // Première lecture : on reprend là où en est l'instance la plus avancée,
-        // sinon on se cale sur l'écriture (rien d'ancien n'est rejoué).
-        int64_t shared = AtomicLoad64(readFrame);
-        m_cursor = (shared > 0 && shared <= written && written - shared < (int64_t)STREAMEE_RING_FRAMES) ? shared : written;
+    const int64_t shared = AtomicLoad64(readFrame);
+    // On se cale sur l'instance la plus avancée (là où l'application écrit) :
+    //  - à la première lecture ;
+    //  - si l'on a pris du retard (flux resté en pause pendant qu'un autre logiciel lisait le micro).
+    // Sans ce recalage, une instance en retard ne fait jamais avancer read_frame : l'application
+    // attend, n'écrit plus, et plus aucun son n'arrive dans le micro.
+    const int64_t maxLag = (int64_t)m_rate / 10;  // 100 ms
+    if (m_cursor < 0 || m_cursor + maxLag < shared) {
+        m_cursor = shared > 0 ? shared : written;
     }
 
     const int64_t oldest = written - (int64_t)STREAMEE_RING_FRAMES;
@@ -229,7 +233,7 @@ void StreameeApo::MixInjected(float* out, UINT32 frames) {
     m_cursor += frames;
 
     // read_frame = max(read_frame, curseur) — plusieurs instances peuvent lire en parallèle.
-    int64_t seen = AtomicLoad64(readFrame);
+    int64_t seen = shared;
     while (seen < m_cursor) {
         int64_t prev = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(readFrame), m_cursor, seen);
         if (prev == seen) break;

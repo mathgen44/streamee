@@ -1,6 +1,6 @@
 [package]
 name = "streamee"
-version = "0.1.0"
+version = "0.1.1"
 description = "Interface légère pour streamers : pad de sons envoyés directement dans le micro"
 authors = ["mathgen44"]
 license = "MIT"
